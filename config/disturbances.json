@@ -1,0 +1,14 @@
+{
+  "nominal": {
+    "profile": "mission",
+    "scale": 0.5
+  },
+  "correlated_gust": {
+    "profile": "mission",
+    "scale": 1.0
+  },
+  "adverse_wind": {
+    "profile": "adverse_wind",
+    "scale": 1.0
+  }
+}
