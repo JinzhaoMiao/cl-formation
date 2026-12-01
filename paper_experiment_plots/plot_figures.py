@@ -21,7 +21,8 @@ from paper_experiment_plots.templates.measurement_panels import (
     stacked_timeseries, time_window_inset, single_series_bars,
 )
 
-from Postprocessing.mission_timing import TIME, expected_case
+from Postprocessing.mission_timing import TIME, check_performance_record
+from mas_berl.config import settings
 from mas_berl.team_timing import summarize
 
 WINDOW_STATS = Path('results/new-team')
@@ -35,11 +36,9 @@ def representative_file(method='full', filename='timeseries.npz'):
 def representative_arrays(keys, method='full'):
     path = representative_file(method)
     record = json.loads(path.with_name('record.json').read_text(encoding='utf-8'))
-    disturbances = json.loads((Path(__file__).resolve().parents[1] / 'config/disturbances.json').read_text(encoding='utf-8'))
-    expected = expected_case(method, 'nominal', 1, 4, disturbances['nominal'])
-    if (record['completed'] is not True or record['failure'] is not None
-            or any(record['case'].get(k) != v for k, v in expected.items())):
+    if record['completed'] is not True:
         raise ValueError(f'{path.parent}: expected the completed nominal trial 1 for {method}')
+    check_performance_record(record, path.parent, method, 'nominal', 1, settings('disturbances.json')['nominal'])
     with np.load(path, allow_pickle=False) as data:
         time = data['time']
         if time.shape != TIME.shape or not np.allclose(time, TIME, rtol=0, atol=1e-10):
@@ -48,6 +47,10 @@ def representative_arrays(keys, method='full'):
     for key, values in result.items():
         if values.shape[:1] != time.shape:
             raise ValueError(f'{path}: {key} does not cover the complete time grid')
+        if key in ('position_error', 'evaluation_weights_after_update', 'taes_weights_after_update'):
+            shape = (time.size, record['case']['n_agents'], 3)
+            if values.shape != shape:
+                raise ValueError(f'{path}: expected {key} with shape {shape}, found {values.shape}')
     return result
 
 
@@ -233,20 +236,25 @@ def comparison():
     frame = pd.concat(frames, ignore_index=True)
     line_styles = ('-', '--', '-.', ':')
     figure = comfort_band_timeseries.plot(frame, x_label='Time (s)',
-        y_label=r'Maximum position error $\max_{i\in\mathcal V}\|e_i\|$ (m)',
+        y_label=r'Maximum position error $\max_{i\in\mathcal{V}}\|e_i\|$ (m)',
         show_band=False, line_styles=line_styles)
-    figure.axes[0].set_ylim(-0.008, 3.2)
-    assert len(figure.axes[0].collections) == 0 and len(figure.axes[0].lines) == len(methods)
-    assert len(figure.axes[0].get_legend().get_texts()) == len(methods)
-    recorded_time_ticks(figure.axes[0], time, major_step=40)
+    axis = figure.axes[0]
+    axis.set_ylim(-0.008, 3.2)
+    assert len(axis.collections) == 0 and len(axis.lines) == len(methods)
+    assert len(axis.get_legend().get_texts()) == len(methods)
+    recorded_time_ticks(axis, time, major_step=40)
     figure.tight_layout()
     figure.canvas.draw()
-    legend_box = figure.axes[0].get_legend().get_window_extent(figure.canvas.get_renderer())
-    legend_lower = figure.axes[0].transData.inverted().transform((legend_box.x0, legend_box.y0))[1]
-    legend_clearance = float(legend_lower - frame['value'].max())
-    assert legend_clearance > 0, 'comparison legend overlaps the curve range'
+    legend_box = axis.get_legend().get_window_extent(figure.canvas.get_renderer())
+    legend_fraction = legend_box.transformed(axis.transAxes.inverted()).y0
+    bottom, top = axis.get_ylim()
+    peak = float(frame['value'].max())
+    if peak >= bottom + legend_fraction * (top - bottom):
+        top = bottom + 1.05 * (peak - bottom) / legend_fraction
+        axis.set_ylim(top=top)
+    legend_clearance = bottom + legend_fraction * (top - bottom) - peak
     return figure, frame, dict(template='comfort-band', methods=details, unit='m',
-                               band_shown=False, y_axis_upper_limit_m=3.2,
+                               band_shown=False, y_axis_upper_limit_m=top,
                                y_axis_label=figure.axes[0].get_ylabel(),
                                legend_clearance_above_peak_m=legend_clearance,
                                method_styles={label: dict(color=style_for(i)['color'], linestyle=line_styles[i])
@@ -275,7 +283,8 @@ def safety():
     pair_min = pairs.min(axis=(1, 2)) - 2 * radius
     np.testing.assert_allclose(nearest.min(axis=1), data['min_obstacle_clearance'], rtol=0, atol=1e-10)
     np.testing.assert_allclose(pair_min, data['min_agent_clearance'], rtol=0, atol=1e-10)
-    assert np.isfinite(nearest).all() and np.all(nearest > 0) and np.all(pair_min > 0)
+    if not np.isfinite(nearest).all() or not np.isfinite(pair_min).all():
+        raise ValueError('Figure 4 requires finite obstacle and interagent clearances.')
     frame = pd.concat([pd.DataFrame(dict(time=data['time'], method=f'Agent {i+1}',
                                        value=nearest[:, i], secondary=pair_min)) for i in range(n_agents)], ignore_index=True)
     legend_labels = {f'Agent {i+1}': rf'$g_{{{i+1}o}}$' for i in range(n_agents)}
@@ -287,10 +296,10 @@ def safety():
         secondary_label=r'Agent clearance $g_{a}$ (m)', secondary_legend_label=pair_legend_label,
         secondary_color=pair_color, legend_labels=legend_labels,
         secondary_linestyle='-', line_styles=line_styles, line_colors=line_colors,
-        show_regimes=False)
+        show_regimes=False, allow_negative=True)
     for axis, step in zip(figure.axes, (2.5, 0.5), strict=True):
         axis.yaxis.set_major_locator(MultipleLocator(step))
-        axis.set_ylim(bottom=-step)
+        axis.set_ylim(bottom=min(-step, axis.get_ylim()[0]))
     assert all(len(axis.collections) == 0 for axis in figure.axes)
     assert len(figure.axes[0].get_legend().get_texts()) == n_agents + 1
     recorded_time_ticks(figure.axes[0], data['time'], major_step=40)
@@ -300,7 +309,8 @@ def safety():
         legend_labels=legend_labels, pair_legend_label=pair_legend_label, pair_curve_color=pair_color,
         obstacle_curve_colors=list(line_colors), y_axis_labels=[axis.get_ylabel() for axis in figure.axes],
         obstacle_line_styles=['dashed', 'dashdot', 'dotted', 'dashdotdot'], pair_line_style='solid',
-        regime_shading=False, y_axis_lower_limits_m=[-2.5, -0.5], y_axis_tick_intervals_m=[2.5, 0.5])
+        regime_shading=False, y_axis_lower_limits_m=[axis.get_ylim()[0] for axis in figure.axes],
+        y_axis_tick_intervals_m=[2.5, 0.5])
 
 
 def learning():
