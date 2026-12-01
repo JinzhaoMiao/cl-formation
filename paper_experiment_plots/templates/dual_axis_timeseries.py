@@ -66,6 +66,7 @@ def plot(
     low_regime_label: str = "Low Regime",
     high_regime_label: str = "High Regime",
     show_regimes: bool = True,
+    allow_negative: bool = False,
     title: str | None = None,
     text_engine: str = "latex",
 ) -> plt.Figure:
@@ -82,7 +83,9 @@ def plot(
     if line_colors is not None and len(line_colors) != len(methods):
         raise PlotDataError("one color is required for each primary measurement series")
     secondary = shared_by_time(data, "secondary")
-    if bool((data["value"] < 0.0).any()) or bool((secondary < 0.0).any()):
+    primary_min = float(data["value"].min())
+    secondary_min = float(np.min(secondary))
+    if not allow_negative and min(primary_min, secondary_min) < 0.0:
         raise PlotDataError("dual-axis value and secondary columns must be non-negative")
 
     configure_style(text_engine=text_engine)
@@ -96,10 +99,9 @@ def plot(
     x_min, x_max, _, minor_step = sampled_horizon(x)
     primary_max = float(data["value"].max())
     secondary_max = float(np.max(secondary))
-    primary_axis.set_ylim(0.0, max(primary_max * 1.45, 1.0))
-    secondary_axis.set_ylim(0.0, max(secondary_max * 1.40, 0.048))
+    primary_axis.set_ylim(min(0.0, primary_min * 1.05), max(primary_max * 1.45, 1.0))
+    secondary_axis.set_ylim(min(0.0, secondary_min * 1.05), max(secondary_max * 1.40, 0.048))
 
-    secondary_min = float(np.min(secondary))
     threshold = secondary_min + 0.5 * (secondary_max - secondary_min)
     high_mask = secondary > threshold
     low_mask = ~high_mask
