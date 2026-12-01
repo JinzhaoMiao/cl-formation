@@ -5,42 +5,96 @@ from pathlib import Path
 
 import numpy as np
 
+from mas_berl.config import PAPER_LEARNING_METHODS, PAPER_PREDICTION, configured_plant, mismatched_field, settings
+from mas_berl.learning_case import expected_learning_configuration
 from mas_berl.short_qp_protocol import STOPPING
-from .tables import COMPARISON_METHODS, CONDITIONS, write_csv
+from .tables import COMPARISON_METHODS, CONDITIONS, check_method_columns, check_trial_status, learning_columns, write_csv
 
 
 DT = .02
 CYCLES = 12000
+CYCLE_TIMING_END = 'before_state_lifting'
 TIME = np.arange(CYCLES + 1) * DT
-PAPER_PREDICTION = dict(prediction_gain=10., prediction_step_s=.04, prediction_horizon_s=1.2,
-                       prediction_hold_time_s=.2, policy_period_s=.2, obstacle_motion_prediction=True)
 
 
-def expected_case(method, condition, trial, n_agents, disturbance):
-    expected = dict(method=method, condition=condition, trial=trial, reference='course',
-                    n_agents=n_agents, dt_s=DT, duration_s=240, implementation='scheme1', protocol='paper',
-                    scenario_seed=20390100 + trial, disturbance_seed=20490100 + trial,
-                    disturbance=disturbance, osqp_stopping=STOPPING,
-                    blas_threads=dict(OMP_NUM_THREADS=1, OPENBLAS_NUM_THREADS=1, MKL_NUM_THREADS=1))
-    if method == 'full':
-        expected.update(prediction_integrator='compiled_rk4', prediction_candidates=6, **PAPER_PREDICTION)
-    elif method == 'lin_ddr_mpc':
-        expected.update(prediction_integrator='compiled_zoh', cost_assembly='compiled_quadratic')
+def kernel_fields(method):
+    if method in PAPER_LEARNING_METHODS:
+        return dict(prediction_integrator='compiled_rk4', prediction_candidates=6)
+    if method == 'lin_ddr_mpc':
+        return dict(prediction_integrator='compiled_zoh', cost_assembly='compiled_quadratic')
+    return {}
+
+
+def paper_learning_fields(method):
+    if method not in PAPER_LEARNING_METHODS:
+        return {}
+    return dict(**PAPER_LEARNING_METHODS[method], **PAPER_PREDICTION, **kernel_fields(method),
+                learning_configuration=expected_learning_configuration(method))
+
+
+def protocol_fields(method, n_agents):
+    return dict(reference='course', n_agents=n_agents, dt_s=DT, duration_s=240,
+                plant_parameters=configured_plant(settings('plant.json'), n_agents).plant_parameters(),
+                implementation='scheme1', protocol='paper', osqp_stopping=STOPPING,
+                blas_threads=dict(OMP_NUM_THREADS=1, OPENBLAS_NUM_THREADS=1, MKL_NUM_THREADS=1),
+                **kernel_fields(method))
+
+
+def trial_seeds(trial):
+    return dict(scenario_seed=20390100 + trial, disturbance_seed=20490100 + trial)
+
+
+def expected_case(method, condition, trial, n_agents, disturbance, *, timing=False):
+    expected = dict(method=method, condition=condition, trial=trial, disturbance=disturbance,
+                    **trial_seeds(trial), **protocol_fields(method, n_agents))
+    expected.update(paper_learning_fields(method))
+    if timing:
+        expected['cycle_timing_end'] = CYCLE_TIMING_END
     return expected
 
 
-def read_case(directory, method, condition, trial, disturbance):
-    record = json.loads((directory / 'record.json').read_text(encoding='utf-8'))
+def check_mission_record(record, expected, source, *, require_metrics=True):
     case = record['case']
-    expected = expected_case(method, condition, trial, 4, disturbance)
-    for key, value in expected.items():
-        if case.get(key) != value:
-            raise ValueError(f'{directory}: expected {key}={value!r}, found {case.get(key)!r}')
+    key = mismatched_field(case, expected)
+    if key is not None:
+        raise ValueError(f'{source}: expected {key}={expected[key]!r}, found {case.get(key)!r}')
+    check_method_columns(case, expected['method'], expected, source)
+    failure = record['failure']
     complete = record['completed']
-    metrics = record['trial_metrics']
-    if (complete is not (record['failure'] is None) or metrics['completed'] is not complete
-            or any(metrics[k] != expected[k] for k in ('method', 'condition', 'trial'))):
-        raise ValueError(f'{directory}: inconsistent case and performance records')
+    if complete is not (failure is None) or (failure is not None and not isinstance(failure, dict)):
+        raise ValueError(f'{source}: inconsistent case and failure records')
+    if not require_metrics and 'trial_metrics' not in record:
+        return
+    metrics = record.get('trial_metrics')
+    identity = {key: expected[key] for key in ('method', 'condition', 'trial')}
+    if (not isinstance(metrics, dict) or metrics.get('completed') is not complete
+            or mismatched_field(metrics, identity) is not None):
+        raise ValueError(f'{source}: inconsistent case and performance records (trial_metrics)')
+    details = failure or {}
+    for field, failure_key in (('failure_phase', 'phase'), ('failure_time_s', 'time_s')):
+        if metrics.get(field) != details.get(failure_key):
+            raise ValueError(f'{source}: trial metrics disagree with {field} in the failure record')
+    check_trial_status(metrics, complete, source)
+    return metrics
+
+
+def check_performance_record(record, directory, method, condition, trial, disturbance, *, timing=False,
+                             require_plant=False):
+    expected = expected_case(method, condition, trial, 4, disturbance, timing=timing)
+    if not require_plant and 'plant_parameters' not in record['case']:
+        del expected['plant_parameters']
+    return check_mission_record(record, expected, directory)
+
+
+def read_case(directory, method, condition, trial, disturbance, *, verified_learning=None):
+    record = json.loads((directory / 'record.json').read_text(encoding='utf-8'))
+    check_performance_record(record, directory, method, condition, trial, disturbance, timing=True)
+    if verified_learning is not None and method == 'full':
+        columns = learning_columns(record['case'])
+        if verified_learning and verified_learning != columns:
+            raise ValueError(f'{directory}: inconsistent learning settings across full-method trials')
+        verified_learning.update(columns)
+    complete = record['completed']
     with np.load(directory / 'timeseries.npz', allow_pickle=False) as data:
         time = data['time']
         seconds = data['cycle_compute_time']
@@ -84,11 +138,12 @@ def cycle_statistics(parts):
 def mission_timing(directory):
     disturbances = json.loads((Path(__file__).resolve().parents[1] / 'config/disturbances.json').read_text(encoding='utf-8'))
     cases = {}
+    verified_learning = {}
     for condition in CONDITIONS:
         for trial in range(1, 31):
             cases[condition, trial] = {
                 method: read_case(directory / method / condition / f'trial{trial:03d}',
-                                  method, condition, trial, disturbances[condition])
+                                  method, condition, trial, disturbances[condition], verified_learning=verified_learning)
                 for method in COMPARISON_METHODS
             }
     rows = []
@@ -105,7 +160,8 @@ def mission_timing(directory):
             for subset, parts in samples.items():
                 rows.append(dict(method=method, condition=condition, subset=subset, attempted_runs=len(group),
                                  completed_runs=len(completed), failed_runs=len(group)-len(completed),
-                                 prediction_parameters=json.dumps(PAPER_PREDICTION) if method == 'full' else None,
+                                 cycle_timing_end=CYCLE_TIMING_END,
+                                 **(verified_learning if method == 'full' else learning_columns({'method': method})),
                                  matched_cases=len(matched), **cycle_statistics(parts)))
     return rows
 
