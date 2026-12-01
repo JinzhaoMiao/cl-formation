@@ -1,6 +1,7 @@
 """Check controller selection, forecast inputs and a short closed-loop trajectory."""
 import sys
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -39,8 +40,12 @@ class ProposedControllerTests(unittest.TestCase):
                     self.assertEqual(case['osqp_stopping'], STOPPING)
                     self.assertEqual(case['prediction_candidates'], 6)
                     controller = learning_case.ReviewController(config, initial_weights, family, disturbance_scale, **kwargs)
+                    self.assertIs(case['history'], controller.experimental_settings.history)
+                    self.assertEqual(case['projection_direction_weight'], controller.parameters.projection_direction_weight)
                     self.assertEqual(case['prediction_step_s'], controller.experimental_settings.prediction_step)
                     self.assertEqual(case['prediction_horizon_s'], controller.experimental_settings.prediction_horizon)
+                    self.assertEqual(case['difference_step'], controller.experimental_settings.difference_step)
+                    self.assertEqual(case['collision_loss_weight'], controller.experimental_settings.collision_loss_weight)
                     for key, expected in dict(settings['learning_settings'], history=history).items():
                         self.assertEqual(getattr(controller.experimental_settings, key), expected, key)
                     self.assertEqual(controller.parameters.projection_direction_weight, projection_weight)
@@ -58,6 +63,38 @@ class ProposedControllerTests(unittest.TestCase):
                             run_case.main()
                     native.assert_called_once()
                     self.assertEqual(native.call_args.args[3], 6)
+
+    def test_swapped_learning_configurations_stop_before_simulation(self):
+        parameters = run_case.settings('learning.json')
+        read_settings = run_case.settings
+        for method in parameters:
+            for other in parameters.keys() - {method}:
+                def swapped(filename):
+                    if filename == 'learning.json':
+                        return dict(parameters, **{method: parameters[other]})
+                    return read_settings(filename)
+
+                with self.subTest(method=method, other=other), TemporaryDirectory() as tmp:
+                    argv = ['run_case.py', '--method', method, '--output', str(Path(tmp) / 'case')]
+                    with (patch.object(sys, 'argv', argv), patch.object(run_case, 'settings', swapped),
+                          patch.object(run_case.simulation, 'run_simulation') as simulate):
+                        with self.assertRaisesRegex(ValueError, f'{method}: expected'):
+                            run_case.main()
+                        simulate.assert_not_called()
+
+    def test_each_ablation_changes_only_its_declared_setting(self):
+        parameters = run_case.settings('learning.json')
+        for method in ('no_history', 'no_directional_metric'):
+            for group, key, value in (('learning_settings', 'prediction_gain', 0.),
+                                      ('learning_settings', 'learning_rate', 250.),
+                                      ('controller_overrides', 'tracking_residual', 24.)):
+                other = deepcopy(parameters[method])
+                other[group][key] = value
+                with self.subTest(method=method, key=key), self.assertRaisesRegex(ValueError, key):
+                    learning_case.learning_options(method, other, full_parameters=parameters['full'])
+                changed_full = deepcopy(parameters['full'])
+                changed_full[group][key] = value
+                learning_case.learning_options(method, other, full_parameters=changed_full)
 
     def test_prediction_matches_individual_central_differences(self):
         config = run_case.plant(True, 4)
