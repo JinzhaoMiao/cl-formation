@@ -46,7 +46,8 @@ class PolicyOptimizationSettings(LearningSettings):
     def prediction_parameters(self):
         return dict(prediction_gain=self.prediction_gain, prediction_step_s=self.prediction_step,
                     prediction_horizon_s=self.prediction_horizon, prediction_hold_time_s=self.prediction_hold_time,
-                    policy_period_s=self.policy_period, obstacle_motion_prediction=self.obstacle_motion_prediction)
+                    policy_period_s=self.policy_period, obstacle_motion_prediction=self.obstacle_motion_prediction,
+                    difference_step=self.difference_step, collision_loss_weight=self.collision_loss_weight)
 
 
 SETTINGS = PolicyOptimizationSettings()

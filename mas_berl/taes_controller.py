@@ -158,7 +158,10 @@ class TAESController:
                 q, w = positions[i]-center, velocities[i]-speed
                 distance = float(np.linalg.norm(q))
                 if distance <= 0:
-                    raise RuntimeError(f"Undefined TAES obstacle normal at t={time:.6f}")
+                    raise ControllerFailure(f"Agent {i+1} coincides with obstacle {obstacle.name} at t={time:.6f}", {
+                        "failure_phase": "safe_domain_exit", "control_time_s": float(time),
+                        "agent": i+1, "obstacle": obstacle.name,
+                    })
                 normal = q/distance
                 rate = float(normal @ w)
                 radius = c.agent_radius + obstacle.radius
@@ -182,7 +185,10 @@ class TAESController:
                 q, w = positions[i]-positions[j], velocities[i]-velocities[j]
                 distance = float(np.linalg.norm(q))
                 if distance <= 0:
-                    raise RuntimeError(f"Undefined TAES pair normal at t={time:.6f}")
+                    raise ControllerFailure(f"Agents {i+1} and {j+1} coincide at t={time:.6f}", {
+                        "failure_phase": "safe_domain_exit", "control_time_s": float(time),
+                        "agent": i+1, "other_agent": j+1,
+                    })
                 normal = q/distance
                 rate = float(normal @ w)
                 gap = distance-2*c.agent_radius

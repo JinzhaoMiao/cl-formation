@@ -1,10 +1,32 @@
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+
+PAPER_LEARNING_METHODS = {
+    'full': dict(history=True, projection_direction_weight=16.),
+    'no_history': dict(history=False, projection_direction_weight=16.),
+    'no_directional_metric': dict(history=True, projection_direction_weight=0.),
+}
+PAPER_PREDICTION = dict(prediction_gain=10., prediction_step_s=.04, prediction_horizon_s=1.2,
+                       prediction_hold_time_s=.2, policy_period_s=.2, obstacle_motion_prediction=True,
+                       difference_step=.08, collision_loss_weight=4.)
+
+
+def mismatched_field(record, expected):
+    for key, value in expected.items():
+        actual = record.get(key)
+        if actual != value or isinstance(actual, bool) != isinstance(value, bool):
+            return key
+        if isinstance(value, dict) and mismatched_field(actual, value) is not None:
+            return key
+    return None
 
 
 @dataclass(frozen=True)
@@ -241,6 +263,32 @@ class ExperimentConfig:
             if isinstance(value, np.ndarray):
                 raw[key] = value.tolist()
         return raw
+
+    def plant_parameters(self):
+        return dict(drag=self.drag.tolist(), input_limit=self.input_limit,
+                    control_rate_limit=self.control_rate_limit, disturbance_bound=self.disturbance_bound,
+                    disturbance_correlation_time=self.disturbance_correlation_time)
+
+
+def settings(filename):
+    path = Path(__file__).resolve().parents[1] / 'config' / filename
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def configured_plant(raw, n_agents):
+    config = build_config('paper', raw['seed'])
+    for key, value in raw.items():
+        if key == 'profile':
+            profile = dict(value)
+            profile['scalability_agent_counts'] = tuple(profile['scalability_agent_counts'])
+            config.profile = Profile(**profile)
+        else:
+            if not hasattr(config, key):
+                raise ValueError(f'Unknown plant configuration setting: {key}')
+            if isinstance(getattr(config, key), np.ndarray):
+                value = np.asarray(value, dtype=float)
+            setattr(config, key, value)
+    return config if n_agents == 4 else resize_agent_configuration(config, n_agents)
 
 
 def build_config(profile: str = "quick", seed: int = 20260830) -> ExperimentConfig:

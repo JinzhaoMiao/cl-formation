@@ -2,11 +2,12 @@
 import json
 from pathlib import Path
 from time import perf_counter_ns
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import lru_cache, partial
 import numpy as np
 from . import taes_current_theory as learner
 from .benchmark_scenario import long_course_reference_kinematics
+from .config import PAPER_LEARNING_METHODS, PAPER_PREDICTION, mismatched_field
 
 
 def timed_call(function, samples):
@@ -30,11 +31,63 @@ class ReviewLearningSettings(learner.PolicyOptimizationSettings):
             super().__post_init__()
 
 
-def learning_options(method, parameters=None):
+def _configured_options(parameters):
+    settings = ReviewLearningSettings(**parameters['learning_settings'])
+    overrides = parameters['controller_overrides'].copy()
+    if 'projection_direction_weight' not in overrides:
+        overrides['projection_direction_weight'] = learner.parameters_for_method('proposed').projection_direction_weight
+    return settings, overrides
+
+
+def learning_configuration(settings, overrides):
+    controller = replace(learner.parameters_for_method('proposed'), basis_scale=settings.basis_scale, **overrides)
+    return dict(learning_settings=asdict(settings), controller_parameters=asdict(controller))
+
+
+def expected_learning_configuration(method, full_parameters=None):
+    if full_parameters is None:
+        path = Path(__file__).resolve().parents[1] / 'config' / 'learning.json'
+        full_parameters = json.loads(path.read_text(encoding='utf-8'))['full']
+    settings, overrides = _configured_options(full_parameters)
+    check_learning_method('full', settings.history, overrides['projection_direction_weight'])
+    identity = PAPER_LEARNING_METHODS[method]
+    return learning_configuration(replace(settings, history=identity['history']),
+                                  dict(overrides, projection_direction_weight=identity['projection_direction_weight']))
+
+
+def check_ablation(method, configuration, full_parameters=None):
+    expected = expected_learning_configuration(method, full_parameters)
+    for group, fields in expected.items():
+        key = mismatched_field(configuration[group], fields)
+        if key is not None:
+            raise ValueError(f'{method}: expected {key}={fields[key]!r}, found {configuration[group].get(key)!r}')
+
+
+def learning_options(method, parameters=None, *, full_parameters=None):
     if parameters is None:
         path = Path(__file__).resolve().parents[1] / 'config' / 'learning.json'
-        parameters = json.loads(path.read_text(encoding='utf-8'))[method]
-    return ReviewLearningSettings(**parameters['learning_settings']), parameters['controller_overrides']
+        methods = json.loads(path.read_text(encoding='utf-8'))
+        parameters, full_parameters = methods[method], methods['full']
+    settings, overrides = _configured_options(parameters)
+    check_learning_method(method, settings.history, overrides['projection_direction_weight'])
+    if method != 'full':
+        check_ablation(method, learning_configuration(settings, overrides), full_parameters)
+    return settings, overrides
+
+
+def check_learning_method(method, history, direction_weight):
+    fields = dict(history=history, projection_direction_weight=direction_weight)
+    expected = PAPER_LEARNING_METHODS[method]
+    key = mismatched_field(fields, expected)
+    if key is not None:
+        raise ValueError(f'{method}: expected {key}={expected[key]!r}, found {fields[key]!r}')
+
+
+def check_paper_learning_options(method):
+    settings, _ = learning_options(method)
+    key = mismatched_field(settings.prediction_parameters(), PAPER_PREDICTION)
+    if key is not None:
+        raise ValueError(f'{method}: expected {key}={PAPER_PREDICTION[key]!r} for the paper suite')
 
 
 class ReviewController(learner.PolicyOptimizationController):
@@ -45,6 +98,10 @@ class ReviewController(learner.PolicyOptimizationController):
         reference_at = partial(learner.reference, trajectory=lru_cache(maxsize=2048)(reference_function))
         super().__init__(config, weights, method, disturbance_scale, settings=settings,
                          overrides=overrides, reference_at=reference_at)
+        case_method = (case or {}).get('method', 'full')
+        check_learning_method(case_method, settings.history, self.parameters.projection_direction_weight)
+        if options is not None and case_method != 'full':
+            check_ablation(case_method, dict(learning_settings=asdict(settings), controller_parameters=asdict(self.parameters)))
         self.case = dict(case or {})
         self.review_learning = [] if review_log is None else review_log
         self.learn_step = super().learn

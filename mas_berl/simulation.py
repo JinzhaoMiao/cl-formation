@@ -448,6 +448,17 @@ def _timing_summary(arrays, dt):
     }
 
 
+GRID_TOLERANCE_CYCLES = 1e-8
+
+
+def control_cycle_count(duration, dt):
+    intervals = duration / dt
+    nearest = round(intervals)
+    if abs(intervals - nearest) <= GRID_TOLERANCE_CYCLES:
+        return nearest
+    return int(np.floor(intervals))
+
+
 def run_simulation(
     config: ExperimentConfig,
     method: str | MethodSpec = "proposed",
@@ -510,7 +521,7 @@ def run_simulation(
     )
     if literature_controller is not None and controller_timing is not None:
         literature_controller.step = timed_call(literature_controller.step, controller_timing[0])
-    steps = int(np.floor(duration / dt)) + 1
+    steps = control_cycle_count(duration, dt) + 1
     time_grid = np.arange(steps, dtype=float) * dt
     n_agents = config.n_agents
 

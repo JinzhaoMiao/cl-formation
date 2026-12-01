@@ -4,8 +4,10 @@ from pathlib import Path
 
 import numpy as np
 
-from Postprocessing.mission_timing import CYCLES, TIME, PAPER_PREDICTION, expected_case
+from Postprocessing.mission_timing import CYCLES, TIME, check_mission_record, expected_case
 from Postprocessing.tables import CONDITIONS
+from .config import settings
+from .learning_case import check_paper_learning_options
 
 SIZES = (4, 6, 8, 10, 12)
 TRIALS = (1, 2, 3)
@@ -16,13 +18,13 @@ def filename(size, condition, trial):
     return f'N{size:02d}_{condition}_Trial{trial:03d}.npz'
 
 
-def check_case(record, size, condition, trial):
-    disturbances = json.loads((Path(__file__).resolve().parents[1] / 'config/disturbances.json').read_text(encoding='utf-8'))
-    expected = expected_case('full', condition, trial, size, disturbances[condition])
-    case = record['case']
-    if (record['completed'] is not True or record['failure'] is not None
-            or any(case.get(k) != v for k, v in expected.items())):
-        raise ValueError(f'Incomplete or mismatched team timing record: N={size}, {condition}, trial {trial}')
+def check_case(record, size, condition, trial, *, require_metrics=False):
+    disturbances = settings('disturbances.json')
+    expected = expected_case('full', condition, trial, size, disturbances[condition], timing=True)
+    source = f'Incomplete or mismatched team timing record: N={size}, {condition}, trial {trial}'
+    check_mission_record(record, expected, source, require_metrics=require_metrics)
+    if record['completed'] is not True:
+        raise ValueError(source)
 
 
 def check_channels(data):
@@ -39,13 +41,9 @@ def check_channels(data):
 
 
 def export_record(directory, target, size, condition, trial):
-    from .learning_case import learning_options
-
-    settings, _ = learning_options('full')
-    if settings.prediction_parameters() != PAPER_PREDICTION:
-        raise ValueError('The configured predictor does not match the Figure 6 protocol.')
+    check_paper_learning_options('full')
     record = json.loads((directory / 'record.json').read_text(encoding='utf-8'))
-    check_case(record, size, condition, trial)
+    check_case(record, size, condition, trial, require_metrics=True)
     with np.load(directory / 'timeseries.npz', allow_pickle=False) as src:
         sample = {key: src[key] for key in ('time', *PHASES)}
     check_channels(sample)
