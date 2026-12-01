@@ -5,9 +5,11 @@ from pathlib import Path
 import subprocess
 import sys
 
-from Postprocessing.mission_timing import mission_timing
+from Postprocessing.mission_timing import check_performance_record, mission_timing
+from mas_berl.config import PAPER_LEARNING_METHODS
+from mas_berl.learning_case import check_paper_learning_options
 from mas_berl.team_timing import SIZES, TRIALS, export_record, filename, summarize
-from Postprocessing.tables import CONDITIONS, METHODS, performance, pooled_cycle_table, write_csv
+from Postprocessing.tables import CONDITIONS, METHODS, learning_columns, performance, pooled_cycle_table, write_csv
 
 ENTRY = Path(__file__).resolve().with_name('run_case.py')
 
@@ -19,15 +21,20 @@ def launch(directory, method, condition, *options):
 
 
 def paper_performance(output):
+    disturbances = json.loads((ENTRY.parent / 'config/disturbances.json').read_text(encoding='utf-8'))
+    for method in PAPER_LEARNING_METHODS:
+        check_paper_learning_options(method)
     rows = []
     for trial in range(1,31):
         for condition in CONDITIONS:
             for method in METHODS:
                 directory = output/method/condition/f'trial{trial:03d}'
                 record = launch(directory, method, condition, '--trial', trial)
-                rows.append(record['trial_metrics'])
-    write_csv(output/'trials.csv', rows)
+                metrics = check_performance_record(record, directory, method, condition, trial,
+                                                   disturbances[condition], require_plant=True)
+                rows.append(dict(metrics, **learning_columns(record['case'])))
     table, pairs = performance(rows)
+    write_csv(output/'trials.csv', rows)
     write_csv(output/'table_II.csv', table)
     write_csv(output/'paired_differences.csv', pairs)
     measurements = mission_timing(output)
@@ -36,6 +43,7 @@ def paper_performance(output):
 
 
 def team_timing(output, performance_runs=None):
+    check_paper_learning_options('full')
     if performance_runs is not None:
         for trial in TRIALS:
             for condition in CONDITIONS:

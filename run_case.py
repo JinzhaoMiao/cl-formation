@@ -9,66 +9,50 @@ for variable in THREAD_VARIABLES:
     os.environ[variable] = '1'
 
 import numpy as np
-from mas_berl.learning_case import learning_options
+from mas_berl.learning_case import learning_configuration, learning_options
 from mas_berl import simulation
 from mas_berl.benchmark_scenario import randomized_long_course_scenario, long_course_reference_kinematics
-from mas_berl.config import build_config, Profile, resize_agent_configuration
+from mas_berl.config import PAPER_LEARNING_METHODS, configured_plant, settings
 from mas_berl.short_qp_protocol import STOPPING
+from Postprocessing.mission_timing import CYCLES, CYCLE_TIMING_END, DT
 from Postprocessing.tables import trial_metrics, METHODS, CONDITIONS
 
-CONFIG = Path(__file__).resolve().parent / 'config'
-
-
-def settings(filename):
-    return json.loads((CONFIG / filename).read_text(encoding='utf-8'))
-
-
 def plant(is_learning, n_agents):
-    raw = settings('plant.json' if is_learning else 'baselines.json')
-    config = build_config('paper', raw['seed'])
-    for key, value in raw.items():
-        if key == 'profile':
-            profile = dict(value)
-            profile['scalability_agent_counts'] = tuple(profile['scalability_agent_counts'])
-            config.profile = Profile(**profile)
-        else:
-            if not hasattr(config, key):
-                raise ValueError(f'Unknown plant configuration setting: {key}')
-            if isinstance(getattr(config, key), np.ndarray):
-                value = np.asarray(value, dtype=float)
-            setattr(config, key, value)
-    return config if n_agents == 4 else resize_agent_configuration(config, n_agents)
+    return configured_plant(settings('plant.json' if is_learning else 'baselines.json'), n_agents)
 
 
 def run(args, directory):
+    cycles = simulation.control_cycle_count(args.duration, DT)
+    duration = cycles * DT
     parameters = settings('learning.json')
-    learned = args.method in parameters
+    learned = args.method in PAPER_LEARNING_METHODS
     collect_timing = args.implementation == 'scheme1'
     config = plant(learned, args.agents)
     case = dict(method=args.method, reference='course', condition=args.condition, trial=args.trial,
                 n_agents=args.agents, scenario_seed=20390100 + args.trial, disturbance_seed=20490100 + args.trial,
-                disturbance=settings('disturbances.json')[args.condition], duration_s=args.duration,
-                dt_s=.02, implementation='scheme1', protocol='timing' if collect_timing else 'paper',
+                disturbance=settings('disturbances.json')[args.condition], duration_s=duration,
+                plant_parameters=config.plant_parameters(),
+                dt_s=DT, implementation='scheme1', protocol='timing' if collect_timing else 'paper',
+                cycle_timing_end=CYCLE_TIMING_END,
                 osqp_stopping=dict(STOPPING), blas_threads={key:int(os.environ[key]) for key in THREAD_VARIABLES})
     scene = randomized_long_course_scenario(case['scenario_seed'])
-    duration = args.duration
-    if int(np.floor(duration/.02)) < round(duration/.02):
-        duration = float(np.nextafter(duration, np.inf))
     control, learning = [], []
     failure = None
     review_log = []
     options = None
     if learned:
-        options = learning_options(args.method, parameters[args.method])
-        learning_settings, _ = options
+        options = learning_options(args.method, parameters[args.method], full_parameters=parameters['full'])
+        learning_settings, overrides = options
         case.update(prediction_integrator='compiled_rk4', prediction_candidates=6,
+                    history=learning_settings.history, projection_direction_weight=overrides['projection_direction_weight'],
+                    learning_configuration=learning_configuration(learning_settings, overrides),
                     **learning_settings.prediction_parameters())
     elif args.method == 'lin_ddr_mpc':
         case['prediction_integrator'] = 'compiled_zoh'
         case['cost_assembly'] = 'compiled_quadratic'
     try:
         arrays = simulation.run_simulation(config, 'proposed' if learned else args.method,
-            duration=duration, dt=.02, seed=case['disturbance_seed'],
+            duration=duration, dt=DT, seed=case['disturbance_seed'],
             disturbance_profile=case['disturbance']['profile'], disturbance_scale=case['disturbance']['scale'],
             scenario=scene, obstacles=list(scene.obstacles), reference_function=long_course_reference_kinematics,
             learning_case=case if learned else None, controller_options=options, review_log=review_log,
@@ -79,6 +63,7 @@ def run(args, directory):
         arrays = exc.partial_arrays
         diagnostics = getattr(exc, 'diagnostics', {})
         failure = dict(message=str(exc), phase=diagnostics.get('failure_phase'), time_s=diagnostics.get('control_time_s'))
+        failure.update({key: diagnostics[key] for key in ('agent', 'other_agent', 'obstacle') if key in diagnostics})
     if learned:
         log = review_log[:len(arrays['time'])]
         for source, key in [('evaluation_weights', 'evaluation_weights_after_update'),
@@ -95,17 +80,16 @@ def run(args, directory):
                         obstacles=[obstacle.as_serializable_dict() for obstacle in scene.obstacles])
         (directory/'configuration.json').write_text(json.dumps(geometry, indent=2), encoding='utf-8')
     record = dict(case=case, completed=failure is None, failure=failure)
-    if args.duration == 240:
+    if cycles == CYCLES:
         record['trial_metrics'] = trial_metrics(case, arrays, failure, config.agent_radius)
     if failure is None and collect_timing:
-        n = round(args.duration/.02)
-        assert len(control) == n+1 and (not learned or len(learning) == n+1)
-        controller_ms = 1000*np.array(control[:n])
-        timing = dict(time_s=arrays['time'][:n], cycle_ms=1000*arrays['cycle_compute_time'][:n])
+        assert len(control) == cycles+1 and (not learned or len(learning) == cycles+1)
+        controller_ms = 1000*np.array(control[:cycles])
+        timing = dict(time_s=arrays['time'][:cycles], cycle_ms=1000*arrays['cycle_compute_time'][:cycles])
         if learned:
-            controller_ms += 1000*np.array(learning[:n])
-            timing['predicting_agents'] = np.count_nonzero(arrays['prediction_evaluation_count'][:n] > 0, axis=1)
-            timing['accepted_agents'] = arrays['policy_accept_count'][:n].sum(axis=1)
+            controller_ms += 1000*np.array(learning[:cycles])
+            timing['predicting_agents'] = np.count_nonzero(arrays['prediction_evaluation_count'][:cycles] > 0, axis=1)
+            timing['accepted_agents'] = arrays['policy_accept_count'][:cycles].sum(axis=1)
         np.savez_compressed(directory/'timing.npz', controller_ms=controller_ms, **timing)
     (directory/'record.json').write_text(json.dumps(record, indent=2, allow_nan=False), encoding='utf-8')
     print(f"{args.method}, {args.condition}, {len(arrays['time'])} samples, completed={failure is None}: {directory}")
@@ -127,8 +111,8 @@ def main():
     args = parser.parse_args()
     if args.duration is None:
         args.duration = 16. if args.implementation == 'scheme1' else 240.
-    if (not np.isfinite(args.duration) or not 0.02 <= args.duration <= 240 or
-            abs(args.duration/.02-round(args.duration/.02)) > 1e-8):
+    if (not np.isfinite(args.duration) or not DT <= args.duration <= CYCLES * DT or
+            abs(args.duration / DT - round(args.duration / DT)) > simulation.GRID_TOLERANCE_CYCLES):
         parser.error('Duration must be a multiple of 0.02 in [0.02, 240].')
     if args.agents != 4 and (args.method != 'full' or args.trial not in (1, 2, 3)):
         parser.error('The team-size experiment uses the full method and trials 1, 2 or 3.')
